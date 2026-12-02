@@ -34,25 +34,37 @@ def standard_channels(
 
 
 def read_matched_source(pick_channels=STANDARD_1020):
-    warnings.filterwarnings("ignore")
-    aal_labels = pd.read_csv(require_resource(atlas_match))
-    matched_index = aal_labels[["match_src_index"]].values.astype(int)
-    fwd = mne.read_forward_solution(require_resource(fwd_base), verbose=False)
-    fwd_channels = fwd.ch_names
-    fwd_channels = standard_channels(fwd_channels, rename_1005, ch_upper=True)
+    fwd = mne.read_forward_solution(fwd_base, verbose=False)
+    labels = pd.read_csv(atlas_match)
+    source_idx = labels["match_src_index"].to_numpy(dtype=np.intp)
 
-    if pick_channels:
-        pick_channels = [ch.upper() for ch in pick_channels]
-        pick_id = [fwd_channels.index(ch) for ch in pick_channels]
-    else:
-        pick_id = np.arange(len(pick_channels))
+    gain = fwd["sol"]["data"]
+    n_sources = fwd["nsource"]
+    if gain.shape[1] != 3 * n_sources:
+        raise ValueError("Expected three gain columns per source")
+    if np.any((source_idx < 0) | (source_idx >= n_sources)):
+        raise ValueError("match_src_index is outside the forward source space")
 
-    vetrno_id = fwd["src"][0]["vertno"]
+    aliases = {"T7": "T3", "T8": "T4", "P7": "T5", "P8": "T6"}
 
-    sol = fwd["sol"]["data"][:, vetrno_id]
+    def channel_key(name):
+        name = name.upper()
+        return aliases.get(name, name)
 
-    matched_atlas_sol = sol[:, matched_index[:, 0]]
-    res = matched_atlas_sol[pick_id, :]
+    row_by_name = {channel_key(ch): i for i, ch in enumerate(fwd.ch_names)}
+    rows = [row_by_name[channel_key(ch)] for ch in pick_channels]
+
+    gain_xyz = gain.reshape(len(fwd.ch_names), n_sources, 3)
+    G_xyz = gain_xyz[rows][:, source_idx, :]          # (19, 90, 3)
+
+    source_rr = fwd["source_rr"]
+    center = source_rr.mean(axis=0)
+    radial = source_rr[source_idx] - center          # (90, 3)
+    lengths = np.linalg.norm(radial, axis=1, keepdims=True)
+    if np.any(lengths == 0):
+        raise ValueError("Radial direction is undefined at the source-space center")
+    radial_unit = radial / lengths
+    res = np.einsum("crd,rd->cr", G_xyz, radial_unit)
     return res
 
 
